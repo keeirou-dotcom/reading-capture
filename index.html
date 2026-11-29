@@ -17,7 +17,7 @@
 #bookEditor[hidden]{display:none}
 #bookEditor .book-actions{grid-template-columns:1fr 1fr}
 .stage-shoot{position:absolute;left:50%;transform:translateX(-50%);bottom:9px;z-index:3;width:62px;height:62px;padding:0;border:3px solid #8ac3ff;border-radius:50%;background:#fffffff0;color:#15355a;font-size:27px;box-shadow:0 2px 12px #0008}.stage-shoot:active{transform:translateX(-50%) scale(.95)}.capture-toast{position:absolute;top:42%;left:50%;transform:translate(-50%,-50%);background:#19364fee;padding:14px 22px;border:2px solid #80ddb0;border-radius:14px;z-index:5;font-weight:700;pointer-events:none;opacity:0;transition:opacity .1s;white-space:nowrap}.capture-toast.visible{opacity:1}.stage.flash:after{content:'';position:absolute;inset:0;border:5px solid #fff;pointer-events:none;z-index:4;animation:shotFlash .3s ease-out both}@keyframes shotFlash{from{opacity:1}to{opacity:0}}.preview-nav{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px}.preview-nav span{color:#c5e0fa;font-size:14px}.preview-nav button{flex:1}.camera-status{font-size:12px;color:#b9dcff;padding:5px 15px;background:#15263a}.orientation-setting{display:flex;align-items:center;gap:9px;padding:9px 14px;background:#1b2b3e;font-size:12px}.orientation-setting select{flex:1;min-width:0;background:#314258;color:white;border:1px solid #627a95;border-radius:8px;padding:9px 4px;font-size:12px}.version{color:#8fbdf4}
-</style>
+.walltalk-panel{margin:12px 0;padding:12px;border:1px solid #647b94;border-radius:12px}.walltalk-panel summary{font-weight:bold;cursor:pointer}.walltalk-record{display:flex;align-items:flex-start;gap:10px;padding:10px 0;border-bottom:1px solid #647b94;overflow-wrap:anywhere}.walltalk-record input{flex:0 0 auto;width:20px;height:20px}.walltalk-record span{min-width:0;line-height:1.6}#walltalkStatus{white-space:pre-wrap;overflow-wrap:anywhere}</style>
 </head>
 <body>
 <header><h1>📖 読書キャプチャ</h1><span class="count" id="counter">0 / 10 枚</span></header>
@@ -45,8 +45,19 @@
 <button id="cloudLogout" type="button" hidden>同期用ログインを終了</button>
 <button id="newReading" type="button">別の読書セッションを始める</button>
 <p id="cloudStatus" role="status"></p></details>
+<details id="walltalkPanel" class="walltalk-panel">
+<summary>壁打ち対象・画像容量管理</summary>
+<p class="book-note">未実施の同期記録を初期選択します。複数選択して開始文をコピーしてください。</p>
+<button id="walltalkLoad" type="button">同期記録を読み込む</button>
+<p id="walltalkUsage" class="book-note" aria-live="polite"></p>
+<div id="walltalkRows"></div>
+<p id="walltalkSummary" class="book-note" aria-live="polite"></p>
+<div class="book-actions"><button id="walltalkComplete" type="button" disabled>壁打ち完了・画像削除</button><button id="walltalkRetry" type="button" disabled>削除待ち画像を再試行</button></div>
+<p class="book-note">完了後も書籍・ページ・メモ・撮影枚数は残ります。削除するのはクラウド画像のみです。端末の画像や写真アプリには影響しません。</p>
+<p id="walltalkStatus" role="status" aria-live="polite"></p>
+</details>
 <div class="book-actions"><button id="copyReadingPrompt" type="button" class="primary">壁打ち開始文をコピー</button></div>
-<p class="book-note">読書記録を同期した後に押してください。選択中の書名を入れた開始文を作ります。使うAIの新しいチャットに貼り付けて送信します。今回の記録を読むには、そのAIの読書MCP接続が必要です。</p>
+<p class="book-note">読書記録を同期した後、壁打ち対象を読み込んで選択してください。選択した同期記録を指定した開始文を作ります。使うAIの新しいチャットに貼り付けて送信します。今回の記録を読むには、そのAIの読書MCP接続が必要です。</p>
 <p id="readingPromptStatus" class="book-note" role="status" aria-live="polite"></p>
 <div id="readingPromptPreview" hidden><label for="readingPromptText">新しいチャットに貼り付ける開始文</label><textarea id="readingPromptText" rows="8" readonly style="width:100%;padding:12px;font-size:16px;background:#30465f;color:white;border:1px solid #8196ae;border-radius:9px"></textarea></div>
 <div class="book-actions"><button id="exportBooks">書籍一覧を書き出す</button><button id="importBooks">書籍一覧を読み込む</button></div>
