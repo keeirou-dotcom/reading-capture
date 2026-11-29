@@ -1,3 +1,4 @@
+import {walltalkApi} from './walltalk-api.mjs';
 const element = id => document.getElementById(id);
 const status = message => { element('cloudStatus').textContent = message; };
 const prefix = 'reading-cloud-v1:';
@@ -175,6 +176,11 @@ async function sync() {
   if (!draft) { draft = crypto.randomUUID(); localStorage.setItem(draftKey, draft); }
   const id = hex(await digest(encoder.encode(JSON.stringify([draft,payload,hashes]))));
   // Identical snapshots are idempotent, even after reload or an interrupted request.
+  // Check completed snapshot before upload: retired exact bytes cannot be uploaded again.
+  const existing=await request('/rest/v1/reading_entries?'+new URLSearchParams({select:'id,walltalk_completed_at',id:'eq.'+id}),{method:'GET'});
+  const existingRows=await existing.json();
+  if(!Array.isArray(existingRows))throw Error('同期状態を確認できません。');
+  if(existingRows.some(e=>e.walltalk_completed_at)){status('この記録は壁打ち済みです。新しい読書セッションで再撮影してください。');return;}
   const hashMs=performance.now()-hashStarted;
   const uploadStarted=performance.now();
   let skipped=0, sent=0;
@@ -223,7 +229,7 @@ bind('cloudLogin', login);
 bind('cloudSync', sync);
 bind('cloudLogout', async () => {
   try { await request('/auth/v1/logout?scope=local', {method:'POST'}); }
-  finally {clearSession();}
+  finally {clearSession();resetWalltalk();}
   status('ログアウトしました。');
 });
 restoreDraft();
@@ -237,63 +243,122 @@ element('autoUpload').addEventListener('change',()=>{
 });
 window.addEventListener('reading-photos-changed',()=>{void pumpAuto();});
 window.addEventListener('pagehide',stopAuto);
-window.addEventListener('storage',e=>{if(e.key===prefix+'session'&&!e.newValue)stopAuto();});
+window.addEventListener('storage',e=>{if(e.key===prefix+'session'&&!e.newValue){stopAuto();resetWalltalk();}});
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden')saveDraft();});
 loadSession();
 busyCloud=true;
 finishLogin().then(async()=>{if(token){await ensureSession();status('本人認証済みです。');}}).catch(error=>status(error.message)).finally(()=>{busyCloud=false;element('cloudLogout').hidden=!token;});
 
  
-// The selector reads existing owner-only records; it does not duplicate images.
-const walltalkPanel = document.createElement('details');
-walltalkPanel.innerHTML = '<summary>壁打ち対象の同期記録を選ぶ</summary><p>同じ本の同期記録を複数選べます。記録を読み込んでから開始文をコピーしてください。</p><button type="button">同期記録を読み込む</button><p role="status" aria-live="polite"></p><div></div>';
-element('copyReadingPrompt').parentElement.before(walltalkPanel);
-const walltalkLoad = walltalkPanel.querySelector('button');
-const walltalkStatus = walltalkPanel.querySelector('[role=status]');
-const walltalkRows = walltalkPanel.querySelector('div');
-let walltalkBook = null, walltalkEntries = [], walltalkGeneration = 0;
+// Owner-only walltalk screen. No image bytes are loaded or duplicated here.
+const walltalk = walltalkApi(request);
+const walltalkPanel = element('walltalkPanel');
+const walltalkRows = element('walltalkRows');
+const walltalkStatus = element('walltalkStatus');
+const walltalkUsage = element('walltalkUsage');
+const walltalkSummary = element('walltalkSummary');
+const walltalkLoad = element('walltalkLoad');
+const walltalkComplete = element('walltalkComplete');
+const walltalkRetry = element('walltalkRetry');
+let walltalkBook = null, walltalkEntries = [], walltalkGeneration = 0, walltalkBusy = false, walltalkReady = false;
+function invalidatePrompt() { window.dispatchEvent(new Event('reading-selection-changed')); }
+function updateWalltalkControls() {
+  const selected = walltalkEntries.filter(x=>x.input.checked);
+  const pending = selected.filter(x=>!x.entry.walltalk_completed_at);
+  walltalkSummary.textContent = '選択 '+selected.length+'件 / 未実施 '+pending.length+'件 / 保存画像 '+selected.reduce((n,x)=>n+x.entry.image_hashes.length,0)+'枚（記録ごとの合計）';
+  walltalkLoad.disabled=walltalkBusy;
+  walltalkComplete.disabled=walltalkBusy||!walltalkReady||!pending.length||pending.length>100;
+  walltalkRetry.disabled=walltalkBusy||!walltalkReady;
+  for(const x of walltalkEntries)x.input.disabled=walltalkBusy;
+}
 function resetWalltalk() {
-  walltalkGeneration++; walltalkBook = null; walltalkEntries = [];
-  walltalkRows.replaceChildren(); walltalkStatus.textContent = '';
+  walltalkGeneration++; walltalkBook=null; walltalkReady=false; walltalkEntries=[];
+  walltalkRows.replaceChildren(); walltalkStatus.textContent=''; walltalkUsage.textContent='';
+  invalidatePrompt();updateWalltalkControls();
 }
 window.addEventListener('reading-book-changed', resetWalltalk);
 element('bookSelect').addEventListener('change', resetWalltalk);
 window.readingWalltalkSelection = id => {
-  if (walltalkBook !== id) throw Error('先に壁打ち対象の同期記録を読み込んでください。');
-  const ids = walltalkEntries.filter(x => x.input.checked).map(x => x.id);
-  if (!ids.length) throw Error('壁打ち対象の記録を1件以上選んでください。');
+  if(walltalkBusy||!walltalkReady||walltalkBook!==id)throw Error('先に壁打ち対象の同期記録を読み込んでください。');
+  const ids=walltalkEntries.filter(x=>x.input.checked).map(x=>x.entry.id);
+  if(!ids.length||ids.length>100)throw Error('壁打ち対象を1〜100件選んでください。');
   return ids;
 };
-walltalkLoad.onclick = async () => {
-  const book = currentBook();
-  if (!book) { walltalkStatus.textContent = '本を選んでください。'; return; }
-  resetWalltalk(); const generation = walltalkGeneration;
-  walltalkLoad.disabled = true;
-  try {
-    const rows = [];
-    for (let offset = 0; ; offset += 50) {
-      const query = new URLSearchParams({select:'id,registered_at,last_page,note,capture_count,image_hashes',book_id:'eq.'+book.id,order:'registered_at.asc,id.asc',limit:'50',offset:String(offset)});
-      const response = await request('/rest/v1/reading_entries?'+query, {method:'GET'});
-      const batch = await response.json();
-      if (!Array.isArray(batch)) throw Error('読書履歴の形式が不正です。');
-      rows.push(...batch);
-      if (batch.length < 50) break;
+async function loadWalltalk(book, generation) {
+  const rows=[];
+  for(let offset=0;;offset+=50){
+    const query=new URLSearchParams({select:'id,registered_at,last_page,note,capture_count,image_hashes,walltalk_completed_at',book_id:'eq.'+book.id,order:'registered_at.asc,id.asc',limit:'50',offset:String(offset)});
+    const response=await request('/rest/v1/reading_entries?'+query,{method:'GET'});
+    const batch=await response.json();
+    if(!Array.isArray(batch))throw Error('読書履歴の形式が不正です。');
+    rows.push(...batch);
+    if(batch.length<50)break;
+    if(offset>=100000)throw Error('履歴が多すぎます。');
+  }
+  const usage=await walltalk.usage();
+  if(generation!==walltalkGeneration||currentBook()?.id!==book.id)return false;
+  if(rows.some(e=>!e||!/^[0-9a-f]{64}$/.test(e.id)||!Array.isArray(e.image_hashes)||!('walltalk_completed_at' in e)))throw Error('読書履歴の形式が不正です。');
+  walltalkRows.replaceChildren();walltalkEntries=[];
+  for(const entry of rows){
+    const label=document.createElement('label');label.className='walltalk-record';
+    const input=document.createElement('input');input.type='checkbox';input.checked=!entry.walltalk_completed_at;
+    const summary=document.createElement('span');
+    summary.textContent=(entry.walltalk_completed_at?'壁打ち済み':'未実施')+' ｜ '+new Date(entry.registered_at).toLocaleString('ja-JP')+' ｜ '+(entry.last_page??'未入力')+'ページまで ｜ 保存画像 '+entry.image_hashes.length+'枚 / 撮影 '+entry.capture_count+'枚 ｜ '+(entry.note||'メモなし');
+    input.addEventListener('change',()=>{invalidatePrompt();updateWalltalkControls();});
+    label.append(input,summary);walltalkRows.append(label);walltalkEntries.push({entry,input});
+  }
+  walltalkBook=book.id;walltalkReady=true;
+  const bytes=Number(usage?.bytes),objects=Number(usage?.objects),orphans=Number(usage?.unreferenced_objects),retired=Number(usage?.retired_objects);
+  if([bytes,objects,orphans,retired].every(n=>Number.isFinite(n)&&n>=0)){
+    walltalkUsage.textContent='読書画像の全体容量：'+(bytes/1000000).toFixed(2)+' MB / '+objects+'枚。削除待ち実体 '+retired+'枚、その他の未紐づけ画像 '+Math.max(0,orphans-retired)+'枚（自動削除しません）。';
+  }else walltalkUsage.textContent='保存容量を確認できませんでした。';
+  walltalkStatus.textContent=rows.length?'未実施の記録を初期選択しました。壁打ち済みの記録も再選択できます（削除画像は再撮影が必要です）。':'同期記録がありません。';
+  invalidatePrompt();updateWalltalkControls();return true;
+}
+async function withWalltalk(action,{reload=false}={}){
+  if(walltalkBusy||busyCloud||autoRunning){walltalkStatus.textContent='同期・先行保存・別の操作が終わってから再試行してください。';return;}
+  const book=currentBook();
+  if(!book){walltalkStatus.textContent='本を選んでください。';return;}
+  if(reload)resetWalltalk();
+  const generation=walltalkGeneration;
+  walltalkBusy=true;busyCloud=true;stopAuto();updateWalltalkControls();
+  try{await action(book,generation);}
+  catch(error){if(generation===walltalkGeneration){walltalkReady=false;invalidatePrompt();walltalkStatus.textContent=error.message+' 記録を再読み込みして状態を確認してください。';}}
+  finally{walltalkBusy=false;busyCloud=false;updateWalltalkControls();}
+}
+walltalkLoad.onclick=()=>withWalltalk(loadWalltalk,{reload:true});
+async function deleteQueued(){
+  const result=await walltalk.retryDeletion();
+  return '削除確認 '+result.absent+' / '+result.requested+'枚。'+(result.more?'残りがある可能性があります。再試行してください。':'今回の削除対象は確認済みです。');
+}
+walltalkComplete.onclick=()=>{
+  if(walltalkBusy||busyCloud||!walltalkReady||currentBook()?.id!==walltalkBook)return;
+  const pending=walltalkEntries.filter(x=>x.input.checked&&!x.entry.walltalk_completed_at);
+  const ids=pending.map(x=>x.entry.id);
+  if(!ids.length||ids.length>100)return;
+  const count=pending.reduce((n,x)=>n+x.entry.image_hashes.length,0);
+  if(!confirm('選択した未実施 '+ids.length+'件を壁打ち完了にします。画像参照 '+count+'枚分を解除し、他の未実施記録で使わない画像と過去の削除待ち画像をクラウドから削除します。学びの整理・必要なGitHub保存は終わりましたか？ 削除画像は復元できません。'))return;
+  void withWalltalk(async(book,generation)=>{
+    const result=await walltalk.complete(ids);
+    let message='壁打ち完了を登録しました（新規 '+result.completed+'件）。';
+    try{message+=' '+await deleteQueued();}
+    catch{message+=' 画像削除の確認が完了していません。削除再試行を使ってください。';}
+    if(generation===walltalkGeneration){
+      try{if(await loadWalltalk(book,generation))walltalkStatus.textContent=message;}
+      catch{walltalkReady=false;walltalkStatus.textContent=message+' 記録を再読み込みしてください。';}
     }
-    if (generation !== walltalkGeneration || currentBook()?.id !== book.id) return;
-    for (const entry of rows) {
-      if (!/^[0-9a-f]{64}$/.test(entry.id)) throw Error('記録IDが不正です。');
-      const label = document.createElement('label');
-      const input = document.createElement('input'); input.type = 'checkbox';
-      // Explicit selection until persistent completion tracking is deployed.
-      input.checked = false;
-      const summary = document.createElement('span');
-      summary.textContent = new Date(entry.registered_at).toLocaleString('ja-JP') + ' / ' + (entry.last_page ?? '未入力') + 'ページまで / 画像 ' + (entry.image_hashes?.length ?? 0) + '枚 / ' + (entry.note || 'メモなし');
-      label.append(input,summary); walltalkRows.append(label);
-      walltalkEntries.push({id:entry.id,input});
-    }
-    walltalkBook = book.id;
-    walltalkStatus.textContent = rows.length ? '壁打ちする記録を選択してください（複数可）。' : '同期記録がありません。';
-  } catch (error) {
-    if (generation === walltalkGeneration) { resetWalltalk(); walltalkStatus.textContent = error.message; }
-  } finally { walltalkLoad.disabled = false; }
+  });
 };
+walltalkRetry.onclick=()=>{
+  if(walltalkBusy||busyCloud||!walltalkReady)return;
+  if(!confirm('全書籍の削除待ち画像を再試行します。未実施記録に紐づく画像と通常の未紐づけ画像は削除しません。よろしいですか？'))return;
+  void withWalltalk(async(book,generation)=>{
+    const message=await deleteQueued();
+    if(generation===walltalkGeneration){
+      try{if(await loadWalltalk(book,generation))walltalkStatus.textContent=message;}
+      catch{walltalkReady=false;walltalkStatus.textContent=message+' 記録を再読み込みしてください。';}
+    }
+  });
+};
+walltalkPanel.addEventListener('toggle',()=>{if(walltalkPanel.open&&!walltalkReady&&!walltalkBusy&&!busyCloud&&currentBook())walltalkLoad.onclick();});
+updateWalltalkControls();
