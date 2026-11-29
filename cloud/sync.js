@@ -172,7 +172,7 @@ function commitLibrary(next,selectedId){
 async function refreshLibrary({resolveLocal=false}={}){
  await ensureSession();const local=books.map(b=>({...b})), selected=currentBook()?.id;
  const server=await readCatalog();const map=new Map(server.map(b=>[b.book_id,b]));
- const next=new Map();let selection=selected, unresolved=0;
+ const next=new Map();let selection=selected, unresolved=0;const remaps=[];
  const add=(id,name,url)=>{const existing=next.get(id);if(existing?.url&&url&&existing.url!==url){throw Error('同じ書籍の端末内リンクが競合しています。元の一覧を保持しました。');}next.set(id,{id,name,url:existing?.url||url||''});};
  for(const b of local){
   let row=map.get(b.id);
@@ -193,6 +193,7 @@ async function refreshLibrary({resolveLocal=false}={}){
   if(row?.state==='merged')row=map.get(row.merged_into);
   if(row?.state==='active'){
    add(row.book_id,row.title,b.url);
+   if(b.id!==row.book_id)remaps.push([b.id,row.book_id]);
    if(selected===b.id)selection=row.book_id;
   }else{add(b.id,b.name,b.url);unresolved++;}
  }
@@ -200,6 +201,15 @@ async function refreshLibrary({resolveLocal=false}={}){
  for(const b of catalog.filter(x=>x.state==='active'))add(b.book_id,b.title,'');
  // Do not overwrite a concurrently edited local library.
  if(JSON.stringify(local)!==JSON.stringify(books))throw Error('書籍一覧が変更されました。再取得してください。');
+ if(currentBook()?.id!==selected)throw Error('選択書籍が変わりました。再取得してください。');
+ saveDraft();
+ for(const [from,to] of remaps){
+  const oldKey=prefix+'fields:'+from,newKey=prefix+'fields:'+to;
+  const oldValue=localStorage.getItem(oldKey),newValue=localStorage.getItem(newKey);
+  // Preserve both drafts; never overwrite differing destination inputs.
+  if(oldValue&&!newValue)localStorage.setItem(newKey,oldValue);
+  else if(oldValue&&newValue&&oldValue!==newValue)element('bookCloudStatus').textContent='元の入力は旧IDの端末保存に保持されています。';
+ }
  commitLibrary([...next.values()],selection);
  element('bookCloudStatus').textContent='クラウド '+catalog.filter(b=>b.state==='active').length+'冊。未照合 '+unresolved+'冊。未照合の本は同期前に照合してください。';
 }
@@ -241,7 +251,7 @@ async function sync() {
   const book = currentBook();
   if (!book) throw Error('本ライブラリーから本を選んでください。');
   await requireResolvedBook(book);
-  if(currentBook()?.id!==book.id)throw Error('書籍が変更されました。再試行してください。');
+  if(currentBook()?.id!==book.id||currentBook()?.name!==book.name)throw Error('書籍が変更されました。再試行してください。');
   const raw = element('readPage').value;
   const page = raw ? Number(raw) : null;
   if (!element('readPage').validity.valid || (raw && !Number.isSafeInteger(page))) throw Error('ページ番号を確認してください。');
@@ -317,6 +327,16 @@ bind('bookCloudRefresh',()=>refreshLibrary({resolveLocal:true}));
 bind('bookMerge',mergeLibrary);
 bind('bookUndoMerge',undoLibrary);
 window.readingBookBusy=()=>busyCloud||autoRunning;
+window.readingRenameBook=async(book,name)=>{
+ if(busyCloud||autoRunning)throw Error('同期処理中です。');
+ busyCloud=true;
+ try{
+  const rows=await readCatalog();const row=rows.find(b=>b.book_id===book.id);
+  if(!row)return;
+  if(row.state!=='active')throw Error('先にクラウド書籍一覧を取得してください。');
+  if(row.title!==name)await bookRpc('reading_rename_book',{book:book.id,new_title:name});
+ }finally{busyCloud=false;}
+};
 bind('cloudLogout', async () => {
   try { await request('/auth/v1/logout?scope=local', {method:'POST'}); }
   finally {clearSession();resetWalltalk();}
