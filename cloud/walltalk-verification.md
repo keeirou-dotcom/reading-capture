@@ -21,3 +21,7 @@ Design: all record insertions and completions serialize on one advisory transact
 Rollback: disable new UI first. Keep queue/tombstones and restrictions until all in-flight deletes have stopped; do not restore references to deleted images. Reverting a commit cannot recover a physically deleted JPEG. No production mutation during drafting.
 
 Reference: https://supabase.com/docs/guides/storage/schema/design ; https://supabase.com/docs/guides/storage/security/access-control
+
+## Step 3 UI
+
+The owner screen now connects the adapter, defaults to unchecked completed records, confirms completion and queue cleanup explicitly, and displays actual reading bucket totals. Completion may retry a previously queued deletion for another book, explicitly disclosed in confirmation. Existing orphans are displayed but not deleted. Local IndexedDB and Photos are not deleted. Existing identical completed syncs are detected before image upload. Deploy database migration before frontend; old schema will not support new queries. Verify double clicks, book changes during loading/completion, logout, cancelled confirmation, stale prompt invalidation, >100 records, offline retries and iPhone layout in Step 4. Tests added, not executed yet.
