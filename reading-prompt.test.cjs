@@ -9,7 +9,7 @@ function setup(writeText, selection){
  const context={document:{getElementById:id=>nodes[id]},window:{addEventListener:(name,fn)=>events[name]=fn,readingWalltalkSelection:selection},navigator:{clipboard:{writeText}},currentBook:()=>book};
  for(const name of ['photos','localStorage','fetch'])Object.defineProperty(context,name,{get(){throw Error('Unexpected data or network access: '+name);}});
  vm.runInNewContext(source,context);
- return {nodes,click:()=>nodes.copyReadingPrompt.click(),change:b=>{book=b;events['reading-book-changed']();}};
+ return {nodes,click:()=>nodes.copyReadingPrompt.click(),change:b=>{book=b;events['reading-book-changed']();},selectionChanged:()=>events['reading-selection-changed']()};
 }
 test('copies selected title without private URL or extra data; does not read images/storage/network',async()=>{let text;const h=setup(async t=>text=t);await h.click();assert(text.includes('テストの本'));assert(!text.includes('private.invalid'));assert(text.includes('接続できない'));assert(text.includes('問い一つ'));assert.equal(h.nodes.readingPromptPreview.hidden,false);assert(h.nodes.readingPromptStatus.textContent.includes('コピーしました'));});
 test('no selected book never copies',async()=>{let n=0;const h=setup(async()=>n++);h.change(null);await h.click();assert.equal(n,0);assert(h.nodes.readingPromptStatus.textContent.includes('選んで'));});
@@ -23,3 +23,6 @@ test('selection changed during copy is reported instead of success',async()=>{le
 
 test('copies explicit ordered record IDs and image retry instructions',async()=>{let text;const ids=['a'.repeat(64),'b'.repeat(64)];const h=setup(async t=>text=t,()=>ids);await h.click();assert(text.includes(JSON.stringify(ids)));assert(text.includes('マルチモーダル'));assert(text.includes('再試行'));});
 test('selection not ready prevents copy',async()=>{let n=0;const h=setup(async()=>n++,()=>{throw Error('先に読み込んでください');});await h.click();assert.equal(n,0);assert(h.nodes.readingPromptStatus.textContent.includes('読み込んで'));});
+
+test('record selection invalidates previously generated prompt',async()=>{const h=setup(async()=>{},()=>['a'.repeat(64)]);await h.click();h.selectionChanged();assert.equal(h.nodes.readingPromptPreview.hidden,true);assert.equal(h.nodes.readingPromptText.value,'');});
+test('walltalk screen declares all management controls',()=>{const html=fs.readFileSync(__dirname+'/index.html','utf8');for(const id of ['walltalkPanel','walltalkRows','walltalkLoad','walltalkComplete','walltalkRetry','walltalkUsage','walltalkSummary','walltalkStatus'])assert.equal(html.split('id="'+id+'"').length,2);assert(html.includes('id="walltalkComplete" type="button" disabled'));});
