@@ -128,4 +128,20 @@ begin
 end $$;
 revoke all on function public.reading_lookup(text,text,text,integer,integer) from public,anon,authenticated;
 grant execute on function public.reading_lookup(text,text,text,integer,integer) to service_role;
+-- Rename only an active owned canonical ID, never update historical snapshots.
+create function reading_private.rename_book(book text,new_title text) returns jsonb
+language plpgsql volatile security definer set search_path='' as $
+begin
+ if not reading_private.is_writer() then raise insufficient_privilege;end if;
+ if current_setting('transaction_isolation')<>'read committed' then raise exception 'Read committed required';end if;
+ if new_title is null or length(btrim(new_title)) not between 1 and 200 or reading_private.book_title_key(new_title)='' then raise exception 'Invalid title';end if;
+ perform pg_catalog.pg_advisory_xact_lock(20261129,482);
+ if exists(select 1 from reading_private.books b where b.owner_id=auth.uid() and b.book_id<>book and b.state<>'merged' and reading_private.book_title_key(b.title)=reading_private.book_title_key(new_title)) then raise exception 'Same title exists';end if;
+ update reading_private.books b set title=btrim(new_title),updated_at=now() where b.owner_id=auth.uid() and b.book_id=book and b.state='active';
+ if not found then raise exception 'Active book not found';end if;
+ return jsonb_build_object('book_id',book,'title',btrim(new_title));
+end $;
+create function public.reading_rename_book(book text,new_title text) returns jsonb language sql volatile security invoker set search_path='' as $select reading_private.rename_book(book,new_title)$;
+revoke all on function reading_private.rename_book(text,text),public.reading_rename_book(text,text) from public,anon,authenticated;
+grant execute on function reading_private.rename_book(text,text),public.reading_rename_book(text,text) to authenticated;
 commit;
