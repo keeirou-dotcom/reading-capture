@@ -1,0 +1,38 @@
+name: Walltalk Storage integration
+on:
+  pull_request:
+  push:
+    branches:
+      - draft/multi-reading-walltalk-20261129
+permissions:
+  contents: read
+jobs:
+  storage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: supabase/setup-cli@v1
+        with:
+          version: 2.65.5
+      - name: Start disposable Supabase
+        run: |
+          supabase init
+          supabase start -x studio,imgproxy,inbucket,edge-runtime,logflare,vector,supavisor,realtime
+      - name: Apply reading schema only to local database
+        run: |
+          psql postgresql://postgres:postgres@127.0.0.1:54322/postgres -v ON_ERROR_STOP=1 -f cloud/data.sql
+          psql postgresql://postgres:postgres@127.0.0.1:54322/postgres -v ON_ERROR_STOP=1 -f cloud/walltalk-completion.sql
+          psql postgresql://postgres:postgres@127.0.0.1:54322/postgres -v ON_ERROR_STOP=1 -c "NOTIFY pgrst, 'reload schema';"
+      - name: Generate synthetic JPEG
+        run: |
+          python -m pip install Pillow==11.3.0
+          python -c "from PIL import Image; Image.new('RGB',(64,64),(220,220,220)).save('cloud/tests/test-image.jpg','JPEG')"
+      - name: Verify Storage API using test owner and images
+        run: node cloud/tests/storage-integration.mjs
+      - name: Stop disposable stack
+        if: always()
+        run: supabase stop --no-backup
