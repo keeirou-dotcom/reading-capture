@@ -32,7 +32,7 @@
 <section class="library-panel" aria-label="本ライブラリー">
 <h2>📚 本ライブラリー</h2>
 <label for="bookSelect">壁打ちする本</label><select id="bookSelect"><option value="">本を登録してください</option></select>
-<div class="book-actions"><button id="openBook" class="primary" disabled>③ 指示文をコピーしてリンクを開く</button><button id="addBook">＋ 本を登録</button><button id="editBook" disabled>本を編集</button><button id="deleteBook" disabled>登録を削除</button></div>
+<div class="book-actions"><button id="bookCloudRefresh" type="button">クラウドの書籍一覧を取得</button><button id="bookMerge" type="button">重複書籍を統合</button><button id="bookUndoMerge" type="button">統合を戻す</button></div><p id="bookCloudStatus" role="status" class="book-note">本人認証後に書籍を照合します。</p><div class="book-actions"><button id="openBook" class="primary" disabled>③ 指示文をコピーしてリンクを開く</button><button id="addBook">＋ 本を登録</button><button id="editBook" disabled>本を編集</button><button id="deleteBook" disabled>端末のリンクを解除</button></div>
 <details id="readingCloud"><summary>読書記録を同期</summary>
 <p>選択中の本と、今回読んだ範囲・自分のメモを登録します。</p>
 <label>読んだ最終ページ（任意）<input id="readPage" type="number" min="1" max="99999"></label>
@@ -63,7 +63,7 @@
 <div class="book-actions"><button id="exportBooks">書籍一覧を書き出す</button><button id="importBooks">書籍一覧を読み込む</button></div>
 <input id="importBooksFile" type="file" accept=".json,application/json" hidden>
 <div id="bookEditor" hidden><label for="bookName">本のタイトル</label><input id="bookName" type="text" maxlength="100" placeholder="例：静かな時間の使い方"><label for="bookUrl">リンクURL（Webページ・チャットなど）</label><input id="bookUrl" type="url" autocomplete="off" spellcheck="false" placeholder="https://example.com/"><div class="book-actions"><button id="cancelBook">キャンセル</button><button id="saveBook" class="primary">登録を保存</button></div></div>
-<p class="book-note">書籍一覧はブラウザごとに保存されます。機種変更・ホーム画面版への移行には「書き出す」「読み込む」を使ってください。保存・共有する画像に01/07などの順序番号を追加します。元画像は変更しません。画像を保存してチェックした後、登録先を開きます。指示文はコピーされるので、リンク先で貼り付け、画像は「＋」等から添付してください。</p>
+<p class="book-note">書籍IDはクラウドと照合します。チャットURLは端末にのみ保存します。書き出しファイルにもURLが含まれるため取り扱いに注意してください。保存・共有する画像に01/07などの順序番号を追加します。元画像は変更しません。画像を保存してチェックした後、登録先を開きます。指示文はコピーされるので、リンク先で貼り付け、画像は「＋」等から添付してください。</p>
 </section>
 <footer>1セット10枚（見開きで約20ページ）。画像は端末内に自動一時保存しますが、ブラウザのデータ削除や容量不足などで消える可能性があります。写真アプリへの保存を必ず確認してください。撮影した画像は端末内に保存します。「今回の撮影画像も本人専用ストレージに保存」を選んで同期した場合だけ、画像をアップロードします。</footer>
 <div id="preview"><div class="image-area" id="imageArea"><img id="large" alt="撮影画像の確認"></div><div class="preview-nav"><button id="prevPhoto">← 前へ</button><span id="photoPosition"></span><button id="nextPhoto">次へ →</button></div><div class="controls"><button id="closePreview">戻る</button><button id="rotateLeft">↶ 左90°</button><button id="rotateRight">↷ 右90°</button><button id="rotateFlip">180°反転</button><button id="zoom">拡大</button><button id="deleteOne">この画像を削除</button></div></div>
@@ -77,11 +77,11 @@ let books=[], editingBookId=null;
 function validChatURL(value){
  try{const u=new URL(value);return (u.protocol==='https:'||u.protocol==='http:')?u.href:null;}catch(e){return null;}
 }
-function loadBooks(){try{const data=JSON.parse(localStorage.getItem(BOOKS_KEY)||'[]');books=Array.isArray(data)?data.filter(b=>b&&typeof b.id==='string'&&typeof b.name==='string'&&validChatURL(b.url)):[];}catch(e){books=[];}renderBooks();}
+function loadBooks(){try{const data=JSON.parse(localStorage.getItem(BOOKS_KEY)||'[]');books=Array.isArray(data)?data.filter(b=>b&&typeof b.id==='string'&&typeof b.name==='string'&&(b.url===''||validChatURL(b.url))):[];}catch(e){books=[];}renderBooks();}
 function storeBooks(){localStorage.setItem(BOOKS_KEY,JSON.stringify(books));}
 function exportBookLibrary(){
  if(!books.length){alert('書き出す本がありません');return;}
- const payload={format:'reading-capture-library',version:1,exportedAt:new Date().toISOString(),books:books.map(({name,url})=>({name,url}))};
+ const payload={format:'reading-capture-library',version:2,exportedAt:new Date().toISOString(),books:books.map(({id,name,url})=>({id,name,url}))};
  const blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'});
  const link=document.createElement('a');const href=URL.createObjectURL(blob);
  link.href=href;link.download='reading-capture-library.json';document.body.append(link);link.click();link.remove();
@@ -90,21 +90,24 @@ function exportBookLibrary(){
 }
 async function importBookLibrary(file){
  if(!file)return;
+ if(window.readingBookBusy?.()){alert('同期処理中です。');return;}
  if(file.size>1024*1024){alert('ファイルが大きすぎます（1MB以下）。');return;}
  try{
   const payload=JSON.parse(await file.text());
-  if(!payload||payload.format!=='reading-capture-library'||payload.version!==1||!Array.isArray(payload.books))throw Error('読書キャプチャの書籍一覧ファイルではありません');
+  if(window.readingBookBusy?.())throw Error('同期処理中です。');
+  if(!payload||payload.format!=='reading-capture-library'||![1,2].includes(payload.version)||!Array.isArray(payload.books))throw Error('読書キャプチャの書籍一覧ファイルではありません');
   if(payload.books.length>500)throw Error('書籍数が多すぎます');
   const incoming=payload.books.map(b=>{
-   if(!b||typeof b.name!=='string'||!b.name.trim()||b.name.length>100||typeof b.url!=='string'||!validChatURL(b.url))throw Error('登録情報に不正なタイトルまたはURLがあります');
-   return {name:b.name.trim(),url:validChatURL(b.url)};
+   if(!b||typeof b.name!=='string'||!b.name.trim()||b.name.length>100||typeof b.url!=='string'||(b.url!==''&&!validChatURL(b.url))||(payload.version===2&&(typeof b.id!=='string'||!/^[A-Za-z0-9_-]{1,160}$/.test(b.id))))throw Error('登録情報に不正なタイトルまたはURLがあります');
+   return {id:payload.version===2?b.id:crypto.randomUUID(),name:b.name.trim(),url:b.url?validChatURL(b.url):''};
   });
   let added=0,duplicates=0,conflicts=0;
   const next=books.slice();
   for(const b of incoming){
-   if(next.some(x=>x.name===b.name&&x.url===b.url)){duplicates++;continue;}
-   if(next.some(x=>x.name===b.name||x.url===b.url)){conflicts++;continue;}
-   next.push({id:'book-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,10),...b});added++;
+   const same=next.find(x=>x.id===b.id);
+   if(same){if(!same.url&&b.url){next[next.indexOf(same)]={...same,url:b.url};added++;}else if(same.url!==b.url){conflicts++;}else duplicates++;continue;}
+   if(payload.version===1&&next.some(x=>x.name===b.name&&x.url===b.url)){duplicates++;continue;}
+   next.push({...b});added++;
   }
   if(!added){alert('新たな登録はありません。重複 '+duplicates+'件、同名・同URLの競合 '+conflicts+'件（既存情報は変更していません）。');return;}
   if(!confirm(added+'冊を追加します。\n重複 '+duplicates+'件、競合 '+conflicts+'件はスキップします。\n現在の本ライブラリーは上書きしません。よろしいですか？'))return;
@@ -130,17 +133,19 @@ function showBookEditor(edit){
  $('bookEditor').hidden=false;$('bookName').focus();
 }
 function hideBookEditor(){$('bookEditor').hidden=true;editingBookId=null;}
-function saveBookData(){
- const name=$('bookName').value.trim(),url=validChatURL($('bookUrl').value.trim());
+async function saveBookData(){
+ const name=$('bookName').value.trim(),url=validChatURL($('bookUrl').value.trim())||'';
  if(!name){alert('本のタイトルを入力してください');return;}
- if(!url){alert('http:// または https:// で始まるリンクURLを登録してください。');return;}
+ if($('bookUrl').value.trim()&&!url){alert('http:// または https:// で始まるリンクURLを登録してください。');return;}
+ if(window.readingBookBusy?.()){alert('同期処理中です。');return;}
  const before=books.slice();const id=editingBookId||('book-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,7));
  const index=books.findIndex(b=>b.id===id);
+ if(index>=0&&books[index].name!==name){try{if(!window.readingRenameBook)throw Error('クラウド接続を確認してください。');await window.readingRenameBook(books[index],name);}catch(e){alert(e.message);return;}}
  if(index>=0)books[index]={id,name,url};else books.push({id,name,url});
- try{storeBooks();localStorage.setItem(SELECTED_BOOK_KEY,id);$('bookSelect').value=id;hideBookEditor();renderBooks();msg('本ライブラリーに登録しました');}
+ try{storeBooks();localStorage.setItem(SELECTED_BOOK_KEY,id);$('bookSelect').value=id;hideBookEditor();renderBooks();msg('端末に登録しました。クラウドの書籍一覧を取得して照合してください。');}
  catch(e){books=before;alert('登録情報を保存できませんでした: '+e.message);}
 }
-function deleteBookData(){const b=currentBook();if(!b||!confirm('「'+b.name+'」の登録を削除しますか？ リンク先のデータ自体は削除されません。'))return;const before=books.slice();books=books.filter(x=>x.id!==b.id);try{storeBooks();localStorage.removeItem(SELECTED_BOOK_KEY);renderBooks();msg('本の登録を削除しました');}catch(e){books=before;renderBooks();alert('削除できませんでした: '+e.message);}}
+function deleteBookData(){if(window.readingBookBusy?.()){alert('同期処理中です。');return;}const b=currentBook();if(!b||!confirm('「'+b.name+'」の端末内リンクだけを解除しますか？ 書籍・読書記録・画像は保持します。'))return;const before=books.slice();books=books.map(x=>x.id===b.id?{...x,url:''}:x);try{storeBooks();renderBooks();msg('端末内リンクを解除しました');}catch(e){books=before;renderBooks();alert('変更できませんでした: '+e.message);}}
 async function openBookChat(){
  const b=currentBook();if(!b)return;
  if(photos.length&&!$('savedConfirm').checked){alert('先に写真への保存を確認してください');return;}
@@ -153,7 +158,7 @@ async function openBookChat(){
  try{localStorage.setItem(SELECTED_BOOK_KEY,b.id);}catch(e){}
  window.location.assign(url);
 }
-$('bookSelect').onchange=()=>{try{localStorage.setItem(SELECTED_BOOK_KEY,$('bookSelect').value);}catch(e){}renderBooks();};
+$('bookSelect').onchange=()=>{if(window.readingBookBusy?.()){renderBooks();return;}try{localStorage.setItem(SELECTED_BOOK_KEY,$('bookSelect').value);}catch(e){}renderBooks();};
 $('addBook').onclick=()=>showBookEditor(false);
 $('exportBooks').onclick=exportBookLibrary;
 $('importBooks').onclick=()=>$('importBooksFile').click();
