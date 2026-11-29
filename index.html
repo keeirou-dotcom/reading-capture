@@ -90,9 +90,11 @@ function exportBookLibrary(){
 }
 async function importBookLibrary(file){
  if(!file)return;
+ if(window.readingBookBusy?.()){alert('同期処理中です。');return;}
  if(file.size>1024*1024){alert('ファイルが大きすぎます（1MB以下）。');return;}
  try{
   const payload=JSON.parse(await file.text());
+  if(window.readingBookBusy?.())throw Error('同期処理中です。');
   if(!payload||payload.format!=='reading-capture-library'||![1,2].includes(payload.version)||!Array.isArray(payload.books))throw Error('読書キャプチャの書籍一覧ファイルではありません');
   if(payload.books.length>500)throw Error('書籍数が多すぎます');
   const incoming=payload.books.map(b=>{
@@ -137,11 +139,12 @@ async function saveBookData(){
  if(window.readingBookBusy?.()){alert('同期処理中です。');return;}
  const before=books.slice();const id=editingBookId||('book-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,7));
  const index=books.findIndex(b=>b.id===id);
+ if(index>=0&&books[index].name!==name){try{if(!window.readingRenameBook)throw Error('クラウド接続を確認してください。');await window.readingRenameBook(books[index],name);}catch(e){alert(e.message);return;}}
  if(index>=0)books[index]={id,name,url};else books.push({id,name,url});
  try{storeBooks();localStorage.setItem(SELECTED_BOOK_KEY,id);$('bookSelect').value=id;hideBookEditor();renderBooks();msg('端末に登録しました。クラウドの書籍一覧を取得して照合してください。');}
  catch(e){books=before;alert('登録情報を保存できませんでした: '+e.message);}
 }
-function deleteBookData(){const b=currentBook();if(!b||!confirm('「'+b.name+'」の端末内リンクだけを解除しますか？ 書籍・読書記録・画像は保持します。'))return;const before=books.slice();books=books.map(x=>x.id===b.id?{...x,url:''}:x);try{storeBooks();renderBooks();msg('端末内リンクを解除しました');}catch(e){books=before;renderBooks();alert('変更できませんでした: '+e.message);}}
+function deleteBookData(){if(window.readingBookBusy?.()){alert('同期処理中です。');return;}const b=currentBook();if(!b||!confirm('「'+b.name+'」の端末内リンクだけを解除しますか？ 書籍・読書記録・画像は保持します。'))return;const before=books.slice();books=books.map(x=>x.id===b.id?{...x,url:''}:x);try{storeBooks();renderBooks();msg('端末内リンクを解除しました');}catch(e){books=before;renderBooks();alert('変更できませんでした: '+e.message);}}
 async function openBookChat(){
  const b=currentBook();if(!b)return;
  if(photos.length&&!$('savedConfirm').checked){alert('先に写真への保存を確認してください');return;}
@@ -154,7 +157,7 @@ async function openBookChat(){
  try{localStorage.setItem(SELECTED_BOOK_KEY,b.id);}catch(e){}
  window.location.assign(url);
 }
-$('bookSelect').onchange=()=>{try{localStorage.setItem(SELECTED_BOOK_KEY,$('bookSelect').value);}catch(e){}renderBooks();};
+$('bookSelect').onchange=()=>{if(window.readingBookBusy?.()){renderBooks();return;}try{localStorage.setItem(SELECTED_BOOK_KEY,$('bookSelect').value);}catch(e){}renderBooks();};
 $('addBook').onclick=()=>showBookEditor(false);
 $('exportBooks').onclick=exportBookLibrary;
 $('importBooks').onclick=()=>$('importBooksFile').click();
