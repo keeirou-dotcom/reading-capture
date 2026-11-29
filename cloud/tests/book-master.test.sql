@@ -86,3 +86,15 @@ do $$begin
 end $$;
 reset role;
 select 'Book master merge and history assertions passed' result;
+
+set role authenticated;
+select set_config('request.jwt.claims','{"session_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}',false);
+select public.reading_rename_book('legacy-c','Renamed');
+do $$begin
+ if (select title from public.reading_entries where id=repeat('3',64))<>'Legacy client' then raise exception 'Historical title changed';end if;
+ begin perform public.reading_rename_book('legacy-c','Sample');raise exception 'duplicate rename allowed';exception when others then if sqlerrm='duplicate rename allowed' then raise;end if;end;
+end $$;
+reset role;
+set role service_role;
+do $$begin if public.reading_lookup('get_book_details','legacy-c')->0->>'title'<>'Renamed' then raise exception 'Canonical rename missing';end if;end $$;
+reset role;
