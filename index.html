@@ -104,8 +104,9 @@ async function importBookLibrary(file){
   let added=0,duplicates=0,conflicts=0;
   const next=books.slice();
   for(const b of incoming){
-   if(next.some(x=>x.id===b.id)){conflicts++;continue;}
-   if(next.some(x=>x.name===b.name&&x.url===b.url)){duplicates++;continue;}
+   const same=next.find(x=>x.id===b.id);
+   if(same){if(!same.url&&b.url){next[next.indexOf(same)]={...same,url:b.url};added++;}else if(same.url!==b.url){conflicts++;}else duplicates++;continue;}
+   if(payload.version===1&&next.some(x=>x.name===b.name&&x.url===b.url)){duplicates++;continue;}
    next.push({...b});added++;
   }
   if(!added){alert('新たな登録はありません。重複 '+duplicates+'件、同名・同URLの競合 '+conflicts+'件（既存情報は変更していません）。');return;}
