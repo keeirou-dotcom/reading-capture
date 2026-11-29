@@ -70,3 +70,29 @@ assert.equal(rows.length,2);assert.equal(rows[0].note,'keep note');assert.equal(
 const reupload=await raw(file(hashes[0]),anon,owner.token,{method:'POST',headers:{'Content-Type':'image/jpeg','x-upsert':'false'},body:images[0]});assert(!reupload.ok,'retired path reupload allowed');
 const bad=await raw('/rest/v1/reading_entries',anon,owner.token,json('POST',{...entries[0],id:'3'.repeat(64),capture_count:1,image_hashes:[hashes[0]]}));assert(!bad.ok);
 console.log('Actual local Supabase Storage assertions passed: upload/read, reference protection, anonymous/other-user denial, lost response retry, retired path rejection, history retention and byte accounting.');
+
+ // Race a new sync against completion, using distinct synthetic keys.
+ // Either order is valid, but an active reference must never point to a deleted image.
+ for(let i=4;i<10;i++){
+  const bytes=variant(i),hash=h(bytes),first=h(Buffer.from('race-first-'+i)),second=h(Buffer.from('race-second-'+i));
+  const make=id=>({id,book_id:'race-book',title:'Race',last_page:i,note:'keep',capture_count:1,image_hashes:[hash]});
+  await ownerRequest(file(hash),{method:'POST',headers:{'Content-Type':'image/jpeg','x-upsert':'false'},body:bytes});
+  await ownerRequest('/rest/v1/reading_entries',json('POST',make(first)));
+  const [completed,insert]=await Promise.all([api.complete([first]),raw('/rest/v1/reading_entries',anon,owner.token,json('POST',make(second)))]);
+  assert.equal(completed.completed,1);
+  await api.retryDeletion();
+  const active=await (await ownerRequest('/rest/v1/reading_entries?select=id,image_hashes&id=eq.'+second,{method:'GET'})).json();
+  if(insert.ok){assert.equal(active.length,1);assert.deepEqual(active[0].image_hashes,[hash]);assert(await present(hash),'race deleted live reference');await api.complete([second]);await api.retryDeletion();}
+  else{assert.equal(active.length,0);assert(!(await present(hash)));}
+  assert(!(await present(hash)),'retired image remained after retry');
+ }
+ // Existing MCP lookup retains metadata and reports zero stored images after completion.
+ const lookup=async(tool,book,term=null)=>runSql("select public.reading_lookup('"+tool+"','"+book+"',"+(term?"'"+term+"'":"null")+",20,0)::text");
+ const sessions=JSON.parse(await lookup('get_reading_sessions','book-a'));
+ assert.equal(sessions.length,2);assert(sessions.every(x=>x.stored_images===0));assert(sessions.some(x=>x.note==='keep note'));
+ const progress=JSON.parse(await lookup('get_reading_progress','book-a'));
+ assert.equal(progress[0].last_page,20);assert.equal(progress[0].note,'keep second');
+ for(const tool of ['get_books','get_book_details','get_recent_captures','search_reading_notes']){
+  const data=JSON.parse(await lookup(tool,'book-a',tool==='search_reading_notes'?'keep':null));assert(data.length>0,tool+' returned no records');
+ }
+ console.log('Concurrent sync/completion and six existing reading lookup regressions passed.');
