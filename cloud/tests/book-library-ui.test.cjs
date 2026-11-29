@@ -52,5 +52,6 @@ test('unresolved or stale title blocks cloud sync',async()=>{
 });
 test('module and classic script parse',()=>{
  for(const m of html.matchAll(/<script>([\s\S]*?)<\/script>/g))new vm.Script(m[1]);
- new vm.Script(sync.replace(/^import[^\n]*\n/,''));
+ const result=require('node:child_process').spawnSync(process.execPath,['--input-type=module','--check'],{input:sync,encoding:'utf8'});
+ assert.equal(result.status,0,result.stderr);
 });
