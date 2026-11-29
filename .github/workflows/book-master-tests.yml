@@ -28,3 +28,4 @@ jobs:
           psql -v ON_ERROR_STOP=1 -f cloud/data.sql
           psql -v ON_ERROR_STOP=1 -f cloud/walltalk-completion.sql
           psql -v ON_ERROR_STOP=1 -f cloud/tests/book-master.test.sql
+      - run: node --test cloud/tests/book-library-ui.test.cjs
