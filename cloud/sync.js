@@ -148,6 +148,90 @@ async function finishLogin() {
   setSession(await response.json());
   status('本人認証が完了しました。');
 }
+// Book master is authoritative; do not upload unresolved local books.
+const bookRpc=async(name,args={})=>(await request('/rest/v1/rpc/'+name,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(args)})).json();
+let catalog=[];
+async function readCatalog(){
+ const all=[];
+ for(let offset=0;offset<=100000;offset+=100){
+  const batch=await bookRpc('reading_book_catalog',{max_rows:100,row_offset:offset});
+  if(!Array.isArray(batch)||batch.some(b=>!b||typeof b.book_id!=='string'||typeof b.title!=='string'||!['active','archived','merged'].includes(b.state)))throw Error('書籍一覧の形式が不正です。');
+  all.push(...batch);if(batch.length<100)return all;
+ }
+ throw Error('書籍一覧が多すぎます。');
+}
+function commitLibrary(next,selectedId){
+ const previous=books.slice(),previousId=currentBook()?.id;
+ // Preserve the old cache for recovery; never copy it to the server.
+ localStorage.setItem(BOOKS_KEY+':backup',JSON.stringify(previous));
+ try{
+  books=next;storeBooks();if(selectedId)localStorage.setItem(SELECTED_BOOK_KEY,selectedId);
+  renderBooks();restoreDraft();
+ }catch(error){books=previous;storeBooks();if(previousId)localStorage.setItem(SELECTED_BOOK_KEY,previousId);renderBooks();throw error;}
+}
+async function refreshLibrary({resolveLocal=false}={}){
+ await ensureSession();const local=books.map(b=>({...b})), selected=currentBook()?.id;
+ const server=await readCatalog();const map=new Map(server.map(b=>[b.book_id,b]));
+ const next=new Map();let selection=selected, unresolved=0;
+ const add=(id,name,url)=>{const existing=next.get(id);if(existing?.url&&url&&existing.url!==url){throw Error('同じ書籍の端末内リンクが競合しています。元の一覧を保持しました。');}next.set(id,{id,name,url:existing?.url||url||''});};
+ for(const b of local){
+  let row=map.get(b.id);
+  if(!row&&resolveLocal){
+   // Local-only books need explicit authorization before cloud registration.
+   if(confirm('「'+b.name+'」をクラウドと照合・登録しますか？')){
+    const result=await bookRpc('reading_register_book',{requested_id:b.id,book_title:b.name,allow_same_title:false});
+    if(result.status==='choose_existing'){
+     const choices=result.candidates.filter(x=>x.state==='active');
+     const answer=prompt('「'+b.name+'」の既存候補を選択してください。\n'+choices.map((c,i)=>(i+1)+': '+c.title+' ['+c.book_id+']').join('\n')+'\n0: 別の書籍として登録（キャンセルで保留）');
+     if(answer==='0'&&confirm('同名の別の書籍として登録しますか？')){
+      const created=await bookRpc('reading_register_book',{requested_id:b.id,book_title:b.name,allow_same_title:true});
+      row={book_id:created.book_id,title:created.title,state:created.state,merged_into:created.merged_into};
+     }else if(answer!==null&&/^[1-9][0-9]*$/.test(answer)&&choices[Number(answer)-1])row=map.get(choices[Number(answer)-1].book_id);
+    }else if(['existing','created'].includes(result.status))row={book_id:result.book_id,title:result.title,state:result.state,merged_into:result.merged_into};
+   }
+  }
+  if(row?.state==='merged')row=map.get(row.merged_into);
+  if(row?.state==='active'){
+   add(row.book_id,row.title,b.url);
+   if(selected===b.id)selection=row.book_id;
+  }else{add(b.id,b.name,b.url);unresolved++;}
+ }
+ catalog=await readCatalog();
+ for(const b of catalog.filter(x=>x.state==='active'))add(b.book_id,b.title,'');
+ // Do not overwrite a concurrently edited local library.
+ if(JSON.stringify(local)!==JSON.stringify(books))throw Error('書籍一覧が変更されました。再取得してください。');
+ commitLibrary([...next.values()],selection);
+ element('bookCloudStatus').textContent='クラウド '+catalog.filter(b=>b.state==='active').length+'冊。未照合 '+unresolved+'冊。未照合の本は同期前に照合してください。';
+}
+async function requireResolvedBook(book){
+ const rows=await readCatalog();const row=rows.find(b=>b.book_id===book?.id);
+ if(!row||row.state!=='active'||row.title!==book.name)throw Error('先にクラウドの書籍一覧を取得し、書籍ID・書名を照合してください。');
+ return row;
+}
+async function mergeLibrary(){
+ await refreshLibrary();
+ const active=catalog.filter(b=>b.state==='active');
+ const label=active.map((b,i)=>(i+1)+': '+b.title+'（記録'+b.sessions+'件・画像'+b.stored_images+'枚） ['+b.book_id+']').join('\n');
+ const choose=message=>{const a=prompt(message+'\n'+label);return a!==null&&/^[1-9][0-9]*$/.test(a)?active[Number(a)-1]:null;};
+ const source=choose('統合元（重複側）を選択');if(!source)return;
+ const target=choose('統合先（正しい側）を選択');if(!target||source.book_id===target.book_id)return;
+ const records=[];
+ for(let offset=0;;offset+=100){const batch=await bookRpc('reading_book_records',{book:source.book_id,max_rows:100,row_offset:offset,include_isolated:false});if(!Array.isArray(batch))throw Error('履歴形式が不正です。');records.push(...batch);if(batch.length<100)break;if(offset>=100000)throw Error('履歴が多すぎます。');}
+ const isolated=[];
+ for(const e of records.filter(e=>e.book_id===source.book_id&&e.last_page===null&&e.capture_count===0&&e.stored_images===0&&!e.walltalk_completed_at)){
+  if(confirm('画像・ページなしの記録「'+(e.note||'メモなし')+'」を通常履歴から隔離しますか？ 削除はしません。'))isolated.push(e.id);
+ }
+ if(!confirm('「'+source.title+'」['+source.book_id+'] → 「'+target.title+'」['+target.book_id+'] に統合します。隔離 '+isolated.length+'件。記録・画像は削除しません。よろしいですか？'))return;
+ await bookRpc('reading_merge_book',{source_id:source.book_id,target_id:target.book_id,isolated_ids:isolated});
+ await refreshLibrary();
+}
+async function undoLibrary(){
+ catalog=await readCatalog();const merged=catalog.filter(b=>b.state==='merged');
+ const a=prompt('統合を戻す書籍を選択\n'+merged.map((b,i)=>(i+1)+': '+b.title+' ['+b.book_id+']').join('\n'));
+ const row=a!==null&&/^[1-9][0-9]*$/.test(a)?merged[Number(a)-1]:null;
+ if(!row||!confirm('統合を解除します。削除済み画像は復元できません。よろしいですか？'))return;
+ await bookRpc('reading_undo_book_merge',{source_id:row.book_id});await refreshLibrary();
+}
 async function sync() {
   const started=performance.now();
   await config();
@@ -156,6 +240,8 @@ async function sync() {
   const authMs=performance.now()-started;
   const book = currentBook();
   if (!book) throw Error('本ライブラリーから本を選んでください。');
+  await requireResolvedBook(book);
+  if(currentBook()?.id!==book.id)throw Error('書籍が変更されました。再試行してください。');
   const raw = element('readPage').value;
   const page = raw ? Number(raw) : null;
   if (!element('readPage').validity.valid || (raw && !Number.isSafeInteger(page))) throw Error('ページ番号を確認してください。');
@@ -227,6 +313,10 @@ bind('newReading', async () => {
 });
 bind('cloudLogin', login);
 bind('cloudSync', sync);
+bind('bookCloudRefresh',()=>refreshLibrary({resolveLocal:true}));
+bind('bookMerge',mergeLibrary);
+bind('bookUndoMerge',undoLibrary);
+window.readingBookBusy=()=>busyCloud||autoRunning;
 bind('cloudLogout', async () => {
   try { await request('/auth/v1/logout?scope=local', {method:'POST'}); }
   finally {clearSession();resetWalltalk();}
@@ -238,7 +328,7 @@ element('bookSelect').addEventListener('change',()=>{stopAuto();restoreDraft();}
 element('includeImages').addEventListener('change',()=>{if(!element('includeImages').checked)stopAuto();});
 element('autoUpload').addEventListener('change',()=>{
   if(!element('autoUpload').checked){stopAuto();return;}
-  if(!element('includeImages').checked||!currentBook()||!token){stopAuto();autoStatus('先に本を選択し、本人認証と画像保存のチェックを済ませてください。');return;}
+  if(!element('includeImages').checked||!currentBook()||!token||!catalog.some(b=>b.book_id===currentBook().id&&b.state==='active'&&b.title===currentBook().name)){stopAuto();autoStatus('先に本を選択し、本人認証と画像保存のチェックを済ませてください。');return;}
   autoEnabled=true;autoBook=currentBook().id;autoGeneration++;autoStatus('撮影中の先行保存を開始します。');void pumpAuto();
 });
 window.addEventListener('reading-photos-changed',()=>{void pumpAuto();});
@@ -247,7 +337,7 @@ window.addEventListener('storage',e=>{if(e.key===prefix+'session'&&!e.newValue){
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden')saveDraft();});
 loadSession();
 busyCloud=true;
-finishLogin().then(async()=>{if(token){await ensureSession();status('本人認証済みです。');}}).catch(error=>status(error.message)).finally(()=>{busyCloud=false;element('cloudLogout').hidden=!token;});
+finishLogin().then(async()=>{if(token){await ensureSession();status('本人認証済みです。');await refreshLibrary();}}).catch(error=>status(error.message)).finally(()=>{busyCloud=false;element('cloudLogout').hidden=!token;});
 
  
 // Owner-only walltalk screen. No image bytes are loaded or duplicated here.
@@ -265,7 +355,7 @@ function invalidatePrompt() { window.dispatchEvent(new Event('reading-selection-
 function updateWalltalkControls() {
   const selected = walltalkEntries.filter(x=>x.input.checked);
   const pending = selected.filter(x=>!x.entry.walltalk_completed_at);
-  walltalkSummary.textContent = '選択 '+selected.length+'件 / 未実施 '+pending.length+'件 / 保存画像 '+selected.reduce((n,x)=>n+x.entry.image_hashes.length,0)+'枚（記録ごとの合計）';
+  walltalkSummary.textContent = '選択 '+selected.length+'件 / 未実施 '+pending.length+'件 / 保存画像 '+selected.reduce((n,x)=>n+x.entry.stored_images,0)+'枚（記録ごとの合計）';
   walltalkLoad.disabled=walltalkBusy;
   walltalkComplete.disabled=walltalkBusy||!walltalkReady||!pending.length||pending.length>100;
   walltalkRetry.disabled=walltalkBusy||!walltalkReady;
@@ -287,9 +377,7 @@ window.readingWalltalkSelection = id => {
 async function loadWalltalk(book, generation) {
   const rows=[];
   for(let offset=0;;offset+=50){
-    const query=new URLSearchParams({select:'id,registered_at,last_page,note,capture_count,image_hashes,walltalk_completed_at',book_id:'eq.'+book.id,order:'registered_at.asc,id.asc',limit:'50',offset:String(offset)});
-    const response=await request('/rest/v1/reading_entries?'+query,{method:'GET'});
-    const batch=await response.json();
+    const batch=await bookRpc('reading_book_records',{book:book.id,max_rows:50,row_offset:offset,include_isolated:false});
     if(!Array.isArray(batch))throw Error('読書履歴の形式が不正です。');
     rows.push(...batch);
     if(batch.length<50)break;
@@ -297,13 +385,13 @@ async function loadWalltalk(book, generation) {
   }
   const usage=await walltalk.usage();
   if(generation!==walltalkGeneration||currentBook()?.id!==book.id)return false;
-  if(rows.some(e=>!e||!/^[0-9a-f]{64}$/.test(e.id)||!Array.isArray(e.image_hashes)||!('walltalk_completed_at' in e)))throw Error('読書履歴の形式が不正です。');
+  if(rows.some(e=>!e||!/^[0-9a-f]{64}$/.test(e.id)||!Number.isInteger(e.stored_images)||e.stored_images<0||e.stored_images>10||!('walltalk_completed_at' in e)))throw Error('読書履歴の形式が不正です。');
   walltalkRows.replaceChildren();walltalkEntries=[];
   for(const entry of rows){
     const label=document.createElement('label');label.className='walltalk-record';
     const input=document.createElement('input');input.type='checkbox';input.checked=!entry.walltalk_completed_at;
     const summary=document.createElement('span');
-    summary.textContent=(entry.walltalk_completed_at?'壁打ち済み':'未実施')+' ｜ '+new Date(entry.registered_at).toLocaleString('ja-JP')+' ｜ '+(entry.last_page??'未入力')+'ページまで ｜ 保存画像 '+entry.image_hashes.length+'枚 / 撮影 '+entry.capture_count+'枚 ｜ '+(entry.note||'メモなし');
+    summary.textContent=(entry.walltalk_completed_at?'壁打ち済み':'未実施')+' ｜ '+new Date(entry.registered_at).toLocaleString('ja-JP')+' ｜ '+(entry.last_page??'未入力')+'ページまで ｜ 保存画像 '+entry.stored_images+'枚 / 撮影 '+entry.capture_count+'枚 ｜ '+(entry.note||'メモなし');
     input.addEventListener('change',()=>{invalidatePrompt();updateWalltalkControls();});
     label.append(input,summary);walltalkRows.append(label);walltalkEntries.push({entry,input});
   }
@@ -336,7 +424,7 @@ walltalkComplete.onclick=()=>{
   const pending=walltalkEntries.filter(x=>x.input.checked&&!x.entry.walltalk_completed_at);
   const ids=pending.map(x=>x.entry.id);
   if(!ids.length||ids.length>100)return;
-  const count=pending.reduce((n,x)=>n+x.entry.image_hashes.length,0);
+  const count=pending.reduce((n,x)=>n+x.entry.stored_images,0);
   if(!confirm('選択した未実施 '+ids.length+'件を壁打ち完了にします。画像参照 '+count+'枚分を解除し、他の未実施記録で使わない画像と過去の削除待ち画像をクラウドから削除します。学びの整理・必要なGitHub保存は終わりましたか？ 削除画像は復元できません。'))return;
   void withWalltalk(async(book,generation)=>{
     const result=await walltalk.complete(ids);
