@@ -196,6 +196,7 @@ async function sync() {
   await request('/rest/v1/reading_entries?on_conflict=id',{method:'POST',
     headers:{'Content-Type':'application/json',Prefer:'resolution=ignore-duplicates,return=minimal'},
     body:JSON.stringify({id,...payload})});
+  if (typeof resetWalltalk === 'function') resetWalltalk();
   status('「' + book.name + '」の読書記録を同期しました。撮影 ' + captured.length + ' 枚、画像保存 ' + payload.image_hashes.length + ' 枚。所要 '+((performance.now()-started)/1000).toFixed(1)+' 秒。画像送信 '+sent+' 枚、再送省略 '+skipped+' 枚。内訳：認証・設定 '+(authMs/1000).toFixed(1)+'秒、画像識別 '+(hashMs/1000).toFixed(1)+'秒、画像確認・送信 '+(uploadMs/1000).toFixed(1)+'秒、記録登録 '+((performance.now()-recordStarted)/1000).toFixed(1)+'秒。');
 }
 function bind(id, action) {
@@ -241,3 +242,58 @@ document.addEventListener('visibilitychange',()=>{if(document.visibilityState===
 loadSession();
 busyCloud=true;
 finishLogin().then(async()=>{if(token){await ensureSession();status('本人認証済みです。');}}).catch(error=>status(error.message)).finally(()=>{busyCloud=false;element('cloudLogout').hidden=!token;});
+
+ 
+// The selector reads existing owner-only records; it does not duplicate images.
+const walltalkPanel = document.createElement('details');
+walltalkPanel.innerHTML = '<summary>壁打ち対象の同期記録を選ぶ</summary><p>同じ本の同期記録を複数選べます。記録を読み込んでから開始文をコピーしてください。</p><button type="button">同期記録を読み込む</button><p role="status" aria-live="polite"></p><div></div>';
+element('copyReadingPrompt').parentElement.before(walltalkPanel);
+const walltalkLoad = walltalkPanel.querySelector('button');
+const walltalkStatus = walltalkPanel.querySelector('[role=status]');
+const walltalkRows = walltalkPanel.querySelector('div');
+let walltalkBook = null, walltalkEntries = [], walltalkGeneration = 0;
+function resetWalltalk() {
+  walltalkGeneration++; walltalkBook = null; walltalkEntries = [];
+  walltalkRows.replaceChildren(); walltalkStatus.textContent = '';
+}
+window.addEventListener('reading-book-changed', resetWalltalk);
+element('bookSelect').addEventListener('change', resetWalltalk);
+window.readingWalltalkSelection = id => {
+  if (walltalkBook !== id) throw Error('先に壁打ち対象の同期記録を読み込んでください。');
+  const ids = walltalkEntries.filter(x => x.input.checked).map(x => x.id);
+  if (!ids.length) throw Error('壁打ち対象の記録を1件以上選んでください。');
+  return ids;
+};
+walltalkLoad.onclick = async () => {
+  const book = currentBook();
+  if (!book) { walltalkStatus.textContent = '本を選んでください。'; return; }
+  resetWalltalk(); const generation = walltalkGeneration;
+  walltalkLoad.disabled = true;
+  try {
+    const rows = [];
+    for (let offset = 0; ; offset += 50) {
+      const query = new URLSearchParams({select:'id,registered_at,last_page,note,capture_count,image_hashes',book_id:'eq.'+book.id,order:'registered_at.asc,id.asc',limit:'50',offset:String(offset)});
+      const response = await request('/rest/v1/reading_entries?'+query, {method:'GET'});
+      const batch = await response.json();
+      if (!Array.isArray(batch)) throw Error('読書履歴の形式が不正です。');
+      rows.push(...batch);
+      if (batch.length < 50) break;
+    }
+    if (generation !== walltalkGeneration || currentBook()?.id !== book.id) return;
+    for (const entry of rows) {
+      if (!/^[0-9a-f]{64}$/.test(entry.id)) throw Error('記録IDが不正です。');
+      const label = document.createElement('label');
+      const input = document.createElement('input'); input.type = 'checkbox';
+      // Explicit selection until persistent completion tracking is deployed.
+      input.checked = false;
+      const summary = document.createElement('span');
+      summary.textContent = new Date(entry.registered_at).toLocaleString('ja-JP') + ' / ' + (entry.last_page ?? '未入力') + 'ページまで / 画像 ' + (entry.image_hashes?.length ?? 0) + '枚 / ' + (entry.note || 'メモなし');
+      label.append(input,summary); walltalkRows.append(label);
+      walltalkEntries.push({id:entry.id,input});
+    }
+    walltalkBook = book.id;
+    walltalkStatus.textContent = rows.length ? '壁打ちする記録を選択してください（複数可）。' : '同期記録がありません。';
+  } catch (error) {
+    if (generation === walltalkGeneration) { resetWalltalk(); walltalkStatus.textContent = error.message; }
+  } finally { walltalkLoad.disabled = false; }
+};
