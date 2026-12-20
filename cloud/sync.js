@@ -1,3 +1,4 @@
+import {parseBook,candidates} from './incoming.mjs';
 import {walltalkApi} from './walltalk-api.mjs';
 const element = id => document.getElementById(id);
 const status = message => { element('cloudStatus').textContent = message; };
@@ -356,8 +357,109 @@ window.addEventListener('pagehide',stopAuto);
 window.addEventListener('storage',e=>{if(e.key===prefix+'session'&&!e.newValue){stopAuto();resetWalltalk();}});
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden')saveDraft();});
 loadSession();
+
+// Returning from the existing Google sign-in keeps only the proposed title in this tab.
+const importKey=prefix+'incoming';
+function receiveBook(){
+  let hash=location.hash;
+  if(hash.startsWith('#book?'))history.replaceState(null,'',location.pathname+location.search);
+  else if(new URLSearchParams(location.search).has('code')&&sessionStorage.getItem(prefix+'pkce')){
+    hash=sessionStorage.getItem(importKey)||'';
+  }
+  sessionStorage.removeItem(importKey);
+  const proposal=parseBook(hash);
+  if(!proposal)return;
+  const panel=element('incomingBook'),options=element('incomingOptions');
+  const note=message=>{element('incomingStatus').textContent=message;};
+  const {title,author}=proposal;
+  element('incomingTitle').textContent=title;
+  element('incomingAuthor').textContent=author;
+  panel.hidden=false;
+  element('incomingClose').onclick=()=>{panel.hidden=true;};
+  note('書籍一覧を確認しています。');
+  function button(label,action){
+    const btn=document.createElement('button');
+    btn.type='button';btn.textContent=label;btn.className='primary';
+    btn.onclick=async()=>{
+      if(busyCloud||autoRunning||busy){note('処理が終わってからもう一度お試しください。');return;}
+      busyCloud=true;
+      element('incomingClose').disabled=true;
+      btn.disabled=true;
+      try{await action();}
+      catch(error){note(error.message);options.replaceChildren();button('一覧を再確認',reload);}
+      finally{busyCloud=false;btn.disabled=false;element('incomingClose').disabled=false;}
+    };
+    options.append(btn);
+  }
+  function safeToSwitch(){
+    if(photos.length||!storageOK||busy||autoEnabled||!element('bookEditor').hidden)
+      throw Error('撮影中の画像や編集中の本を確認し、自動送信をオフにしてから一覧を再確認してください。');
+  }
+  function select(id){
+    safeToSwitch();
+    const b=books.find(b=>b.id===id);
+    if(!b)throw Error('書籍一覧が更新されました。再確認してください。');
+    saveDraft();
+    localStorage.setItem(SELECTED_BOOK_KEY,id);
+    renderBooks();restoreDraft();
+    options.replaceChildren();
+    note('「'+b.name+'」を選択しました。撮影できます。');
+  }
+  async function reload(){
+    await photoRestore;
+    if(loadSession()?.access_token)await refreshLibrary();
+    display();
+  }
+  function display(){
+    options.replaceChildren();
+    if(!token){
+      note('Googleで本人認証すると登録済みの本を照合できます。書名だけを書籍一覧に保存します。');
+      button('Googleで本人認証して照合',async()=>{
+        sessionStorage.setItem(importKey,hash);
+        await login();
+      });
+      return;
+    }
+    const {exact,related}=candidates(title,books);
+    for(const b of [...exact,...related]){
+      const registered=catalog.some(c=>c.state==='active'&&c.book_id===b.id);
+      button((registered?'登録済み':'端末のみ')+' ・ '+b.name+(exact.length>1?' ［'+b.id.slice(-6)+'］':'')+' を選ぶ',()=>select(b.id));
+    }
+    if(exact.length){note('同じ書名の本があります。登録済みの本を選んでください。');return;}
+    note((related.length?'似た書名があります。別の本か確認してください。':'同じ書名は見つかりませんでした。')+' 登録するのは書名のみです。');
+    button('この書名をクラウドに登録して選ぶ',async()=>{
+      safeToSwitch();
+      if(related.length&&!confirm('似た書名の本とは別に「'+title+'」を登録しますか？'))return;
+      await ensureSession();
+      safeToSwitch();
+      if(candidates(title,books).exact.length)return display();
+      const row=await bookRpc('reading_register_book',{
+        requested_id:'book-'+crypto.randomUUID(),book_title:title,allow_same_title:false
+      });
+      await refreshLibrary();
+      if(row.status==='choose_existing'){
+        display();
+        if(!candidates(title,books).exact.length){
+          options.replaceChildren();
+          note('同名の登録候補があります。本ライブラリーで確認してください。');
+        }
+        return;
+      }
+      if(!['created','existing'].includes(row.status))throw Error('登録結果を確認できません。');
+      select(row.book_id);
+    });
+  }
+  return {display,retry:()=>{note('本人認証または書籍一覧の確認が必要です。');button('再確認',reload);}};
+}
+let incoming;
+try{incoming=receiveBook();}catch{ /* A storage error must not stop normal capture. */ }
+
 busyCloud=true;
-finishLogin().then(async()=>{if(token){await ensureSession();status('本人認証済みです。');await refreshLibrary();}}).catch(error=>status(error.message)).finally(()=>{busyCloud=false;element('cloudLogout').hidden=!token;});
+finishLogin().then(async()=>{
+  if(token){await ensureSession();status('本人認証済みです。');await refreshLibrary();}
+  if(incoming){await photoRestore;incoming.display();}
+}).catch(error=>{status(error.message);incoming?.retry();})
+  .finally(()=>{busyCloud=false;element('cloudLogout').hidden=!token;});
 
  
 // Owner-only walltalk screen. No image bytes are loaded or duplicated here.
